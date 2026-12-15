@@ -14,9 +14,18 @@
 //! [`DEFAULT_MAX_AGE_DAYS`], `0` keeps everything). A removed entry that is
 //! wanted again is a miss: it is made again, as after an update.
 //!
+//! Two times in each root's [`MARKER`] keep that from removing entries that
+//! are still in use:
+//! - when marking began there: until it has run for the whole age, an old
+//!   time only says an entry was written long ago, not that it went unused
+//!   (a valid entry first read after the removal started would go), so
+//!   nothing is removed before then;
+//! - the previous run's start: the age counts back from it, not from now, so
+//!   a player who comes back after months keeps what that run used.
+//!
 //! Only `<root>/<2 hex digits>/<hex digits>` entries and the temporary files
-//! of [`crate::Cache::store`] beside them are considered, so lists and
-//! manifests kept elsewhere under the same roots are never touched.
+//! of [`crate::Cache::store`] beside them are considered, so the marker, lists
+//! and manifests kept under the same roots are never touched.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -29,6 +38,8 @@ pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 /// How long a run waits before it starts removing: its startup reads the
 /// caches hardest.
 const START_AFTER: Duration = Duration::from_secs(90);
+/// Each root's record of when marking began and when the last run started.
+pub const MARKER: &str = ".larp-cache-age";
 
 /// The whole entry at `path`, refreshing its modification time first when
 /// it is older than [`MARK_AFTER`]. The refresh is best effort: a cache on
@@ -77,7 +88,7 @@ fn max_age(value: Option<&str>) -> Option<Duration> {
     (days > 0).then(|| Duration::from_secs(days.saturating_mul(24 * 3600)))
 }
 
-/// What [`prune_unused`] did in one root.
+/// What one removal pass over a root did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Pruned {
     /// Entries removed, and their bytes.
@@ -93,13 +104,95 @@ fn hex(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Removes from `root` the content-addressed entries whose modification
-/// time is older than `max_age` at `now`.
-pub fn prune_unused(root: &Path, max_age: Duration, now: SystemTime) -> Pruned {
-    let mut pruned = Pruned::default();
-    let Some(cutoff) = now.checked_sub(max_age) else {
-        return pruned;
+/// What [`prune_unused`] did in one root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing removed: marking began at `since` and has not covered the
+    /// whole age yet (`since` is now on a root's first run).
+    Marking { since: SystemTime },
+    /// Entries last used before `cutoff` were removed.
+    Pruned { cutoff: SystemTime, pruned: Pruned },
+}
+
+/// The [`MARKER`] times: when marking began and when the last run started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marker {
+    since: SystemTime,
+    last_run: SystemTime,
+}
+
+impl Marker {
+    fn read(root: &Path) -> Option<Marker> {
+        let text = std::fs::read_to_string(root.join(MARKER)).ok()?;
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+        };
+        Some(Marker {
+            since: field("marking_since")?,
+            last_run: field("last_run")?,
+        })
+    }
+
+    /// Written beside and renamed over, so a reader never sees half of it.
+    fn write(self, root: &Path) -> io::Result<()> {
+        let secs = |t: SystemTime| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        };
+        let text = format!(
+            "marking_since {}\nlast_run {}\n",
+            secs(self.since),
+            secs(self.last_run)
+        );
+        let part = root.join(format!("{MARKER}.{}", std::process::id()));
+        std::fs::write(&part, text)?;
+        std::fs::rename(&part, root.join(MARKER)).inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })
+    }
+}
+
+/// Removes from `root` the content-addressed entries no run has used for
+/// `max_age`, counted back from the previous run's start, once marking has
+/// run there for that long (see the module documentation). Records this
+/// run's start for the next one.
+pub fn prune_unused(root: &Path, max_age: Duration, now: SystemTime) -> Outcome {
+    let Some(marker) = Marker::read(root) else {
+        // A root's first run with marking, or a damaged record: start over.
+        let _ = Marker {
+            since: now,
+            last_run: now,
+        }
+        .write(root);
+        return Outcome::Marking { since: now };
     };
+    let _ = Marker {
+        last_run: now,
+        ..marker
+    }
+    .write(root);
+    if now.duration_since(marker.since).unwrap_or_default() < max_age {
+        return Outcome::Marking {
+            since: marker.since,
+        };
+    }
+    let reference = marker.last_run.min(now);
+    let cutoff = reference
+        .checked_sub(max_age)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Outcome::Pruned {
+        cutoff,
+        pruned: remove_unused_before(root, cutoff),
+    }
+}
+
+/// Removes from `root` the content-addressed entries last used before
+/// `cutoff`.
+fn remove_unused_before(root: &Path, cutoff: SystemTime) -> Pruned {
+    let mut pruned = Pruned::default();
     let Ok(shards) = std::fs::read_dir(root) else {
         return pruned;
     };
@@ -199,20 +292,27 @@ pub fn prune_in_background(roots: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new().name("larp-cache-prune".into()).spawn(move || {
         std::thread::sleep(START_AFTER);
         background_io();
+        let days = max_age.as_secs() / (24 * 3600);
         for root in roots {
-            let p = prune_unused(&root, max_age, SystemTime::now());
-            let days = max_age.as_secs() / (24 * 3600);
-            if p.removed > 0 || p.failed > 0 {
-                tracing::info!(
+            match prune_unused(&root, max_age, SystemTime::now()) {
+                Outcome::Pruned { pruned: p, .. } if p.removed > 0 || p.failed > 0 => tracing::info!(
                     root = %root.display(),
                     removed = p.removed,
                     mb = p.removed_bytes >> 20,
                     kept = p.kept,
                     failed = p.failed,
-                    "cache: removed the entries no run has used for {days} days (LARP_CACHE_MAX_AGE_DAYS)"
-                );
-            } else {
-                tracing::debug!(root = %root.display(), kept = p.kept, "cache: no entry unused for {days} days");
+                    "cache: removed the entries no run used in the {days} days before the previous one (LARP_CACHE_MAX_AGE_DAYS)"
+                ),
+                Outcome::Pruned { pruned: p, .. } => {
+                    tracing::debug!(root = %root.display(), kept = p.kept, "cache: no entry unused for {days} days");
+                }
+                Outcome::Marking { since } => {
+                    let marked = SystemTime::now().duration_since(since).unwrap_or_default().as_secs() / (24 * 3600);
+                    tracing::debug!(
+                        root = %root.display(),
+                        "cache: uses marked for {marked} of {days} days, nothing removed until then"
+                    );
+                }
             }
         }
     });
@@ -270,6 +370,105 @@ mod tests {
         cache.path_for(&key)
     }
 
+    /// [`prune_unused`] on a root whose uses have been marked for long and
+    /// whose previous run started at `now`.
+    fn prune_marked(root: &Path, max_age: Duration, now: SystemTime) -> Pruned {
+        Marker {
+            since: now - 1000 * DAY,
+            last_run: now,
+        }
+        .write(root)
+        .unwrap();
+        match prune_unused(root, max_age, now) {
+            Outcome::Pruned { pruned, .. } => pruned,
+            other => panic!("expected a removal pass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_first_run_only_starts_marking_and_removes_nothing() {
+        let scratch = Scratch::new("first");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let now = SystemTime::now();
+        // Written long ago and never marked: its age says nothing about its use.
+        let old = entry(&cache, b"old", b"still used");
+        set_age(&old, now, 400 * DAY);
+
+        assert_eq!(
+            prune_unused(&scratch.0, 30 * DAY, now),
+            Outcome::Marking { since: now }
+        );
+        assert!(old.exists());
+        // Later runs inside the first 30 days of marking remove nothing either.
+        let later = now + 29 * DAY;
+        assert!(matches!(
+            prune_unused(&scratch.0, 30 * DAY, later),
+            Outcome::Marking { .. }
+        ));
+        assert!(old.exists());
+        // Once marking has covered the whole age, an entry no run marked goes.
+        let ready = now + 31 * DAY;
+        assert!(matches!(
+            prune_unused(&scratch.0, 30 * DAY, ready),
+            Outcome::Pruned {
+                pruned: Pruned { removed: 1, .. },
+                ..
+            }
+        ));
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_player_back_after_months_keeps_what_the_previous_run_used() {
+        let scratch = Scratch::new("returning");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let now = SystemTime::now();
+        let previous_run = now - 90 * DAY;
+        // Used by the previous run, and used only long before it.
+        let used = entry(&cache, b"used", b"a");
+        let abandoned = entry(&cache, b"abandoned", b"b");
+        set_age(&used, now, 92 * DAY);
+        set_age(&abandoned, now, 200 * DAY);
+        Marker {
+            since: now - 400 * DAY,
+            last_run: previous_run,
+        }
+        .write(&scratch.0)
+        .unwrap();
+
+        let Outcome::Pruned { cutoff, pruned } = prune_unused(&scratch.0, 30 * DAY, now) else {
+            panic!("marking has run for long enough");
+        };
+        // The marker keeps whole seconds.
+        let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(
+            secs(cutoff),
+            secs(previous_run - 30 * DAY),
+            "the age counts back from the previous run"
+        );
+        assert_eq!((pruned.removed, pruned.kept), (1, 1));
+        assert!(used.exists() && !abandoned.exists());
+        // And this run is the previous one for the next run.
+        assert_eq!(secs(Marker::read(&scratch.0).unwrap().last_run), secs(now));
+    }
+
+    #[test]
+    fn a_damaged_marker_starts_marking_over() {
+        let scratch = Scratch::new("damaged");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let now = SystemTime::now();
+        let old = entry(&cache, b"old", b"x");
+        set_age(&old, now, 400 * DAY);
+        std::fs::write(scratch.0.join(MARKER), "marking_since soon\n").unwrap();
+
+        assert!(matches!(
+            prune_unused(&scratch.0, 30 * DAY, now),
+            Outcome::Marking { .. }
+        ));
+        assert!(old.exists());
+        assert!(Marker::read(&scratch.0).is_some(), "rewritten");
+    }
+
     #[test]
     fn entries_unused_past_the_age_go_and_recent_ones_stay() {
         let scratch = Scratch::new("prune");
@@ -282,7 +481,7 @@ mod tests {
         set_age(&recent, now, 2 * DAY);
         set_age(&edge, now, 30 * DAY - Duration::from_secs(60));
 
-        let p = prune_unused(&scratch.0, 30 * DAY, now);
+        let p = prune_marked(&scratch.0, 30 * DAY, now);
         assert_eq!(
             p,
             Pruned {
@@ -323,7 +522,7 @@ mod tests {
         let tmp = scratch.0.join("ab").join(".tmp-42-0");
         keep(&tmp);
 
-        let p = prune_unused(&scratch.0, 30 * DAY, now);
+        let p = prune_marked(&scratch.0, 30 * DAY, now);
         assert_eq!(
             p.removed, 1,
             "only the old temporary file beside the entries"
@@ -360,7 +559,7 @@ mod tests {
         );
         // So a used entry survives the next removal.
         assert_eq!(
-            prune_unused(&scratch.0, 7 * DAY, SystemTime::now()).removed,
+            prune_marked(&scratch.0, 7 * DAY, SystemTime::now()).removed,
             0
         );
     }
@@ -381,7 +580,7 @@ mod tests {
             .open(&held)
             .unwrap();
 
-        let p = prune_unused(&scratch.0, 30 * DAY, now);
+        let p = prune_marked(&scratch.0, 30 * DAY, now);
         assert_eq!((p.removed, p.failed), (0, 1));
         assert!(held.exists());
     }
@@ -420,11 +619,14 @@ mod tests {
 
     #[test]
     fn a_missing_root_prunes_nothing() {
-        let p = prune_unused(
-            Path::new("Z:\\larp-no-such-cache-root"),
-            DAY,
-            SystemTime::now(),
+        let root = Path::new("Z:\\larp-no-such-cache-root");
+        assert!(matches!(
+            prune_unused(root, DAY, SystemTime::now()),
+            Outcome::Marking { .. }
+        ));
+        assert_eq!(
+            remove_unused_before(root, SystemTime::now()),
+            Pruned::default()
         );
-        assert_eq!(p, Pruned::default());
     }
 }

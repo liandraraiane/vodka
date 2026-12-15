@@ -12,7 +12,7 @@
 mod age;
 mod cache;
 
-pub use age::{Pruned, prune_in_background, prune_unused, read_marking_use};
+pub use age::{Outcome, Pruned, prune_in_background, prune_unused, read_marking_use};
 pub use cache::{Cache, CacheKey};
 
 /// A deterministic transformation of one input into one output.

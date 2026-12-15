@@ -81,7 +81,7 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
-Shader translations and pipeline blobs that no run has used for 30 days are removed from the cache in the background, a minute and a half after the game starts. Each update that changes the shader translator, and each driver update, otherwise leaves a full set of entries that no later run reads. Set `LARP_CACHE_MAX_AGE_DAYS` to another number of days, or to `0` to keep every entry. Saves, settings and the pipeline lists are never removed.
+Shader translations and pipeline blobs that no run used in the 30 days before your previous session are removed from the cache in the background, a minute and a half after the game starts. Each update that changes the shader translator, and each driver update, otherwise leaves a full set of entries that no later run reads. VODKA records each entry's use from the first run with this feature and removes nothing during the first 30 days. Because the period counts back from your previous session, returning after a long break keeps what you last played with. Set `LARP_CACHE_MAX_AGE_DAYS` to another number of days, or to `0` to keep every entry. Saves, settings and the pipeline lists are never removed.
 
 ### DLSS 5 Neural Rendering
 
