@@ -840,7 +840,7 @@ impl Trust {
 
 fn read_shader(path: &Path, lookup: &Lookup) -> Option<HostShader> {
     let _zone = larp_tracy::zone!("shader cache: read");
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = larp_pipeline::read_marking_use(path).ok()?;
     let shader = decode(&lookup.key, &bytes)?;
     if let KeyBasis::Output { digest, .. } = lookup.basis
         && digest_body_bytes(&bytes[..bytes.len() - blake3::OUT_LEN]) != digest

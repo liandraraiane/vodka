@@ -9,8 +9,10 @@
 //! id, converter version and input bytes, so re-running the pipeline after
 //! a game update or a converter fix only redoes what changed.
 
+mod age;
 mod cache;
 
+pub use age::{Pruned, prune_in_background, prune_unused, read_marking_use};
 pub use cache::{Cache, CacheKey};
 
 /// A deterministic transformation of one input into one output.

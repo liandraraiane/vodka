@@ -1359,6 +1359,19 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Removes, in the background, the cache entries no run has used for
+/// `LARP_CACHE_MAX_AGE_DAYS` days: the translations in `shaders` and the
+/// pipeline blobs of every host folder (`blobs*`) in `pipelines`. Results of
+/// earlier builds and earlier drivers are never asked for again
+/// (`larp_pipeline::prune_in_background`).
+pub fn prune_unused_cache_entries(shaders: std::path::PathBuf, pipelines: &std::path::Path) {
+    let blobs = std::fs::read_dir(pipelines).into_iter().flatten().flatten().filter_map(|e| {
+        let dir = e.file_type().is_ok_and(|t| t.is_dir());
+        (dir && e.file_name().to_str().is_some_and(|n| n.starts_with("blobs"))).then(|| e.path())
+    });
+    larp_pipeline::prune_in_background(std::iter::once(shaders).chain(blobs).collect());
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

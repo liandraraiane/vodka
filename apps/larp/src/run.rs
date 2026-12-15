@@ -64,7 +64,11 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let shaders = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
-    crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
+    crate::translate::install_startup_journal(shaders.clone(), crate::BUILD_ID);
+    // Translations of earlier builds and pipeline blobs of earlier drivers
+    // are never asked for again: the entries no run has used for a while go,
+    // in the background. Only the game run does this, not shader preparation.
+    larp_hle::modules::d3d12x::prune_unused_cache_entries(shaders);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

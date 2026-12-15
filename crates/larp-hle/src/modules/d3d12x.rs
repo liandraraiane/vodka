@@ -43,6 +43,14 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
+/// Removes, in the background, the entries of the translation cache in
+/// `dir` and of the pipeline blobs beside it that no run has used for a
+/// while (`LARP_CACHE_MAX_AGE_DAYS`, default 30 days, `0` keeps them).
+pub fn prune_unused_cache_entries(dir: std::path::PathBuf) {
+    let pipelines = dir.with_file_name("pipelines");
+    larp_gpu::pipeline::prune_unused_cache_entries(dir, &pipelines);
+}
+
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Offline shader cache warming helpers (`larp prepare-shaders`).
 pub use larp_gpu::shader_cache::{
