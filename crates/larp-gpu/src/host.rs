@@ -1818,12 +1818,18 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
         return f64::NAN;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - figures[0] / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    if crate::cardzones::times() {
+    if card_clock_level(crate::cardzones::times()) == tracing::Level::INFO {
         tracing::info!("{}", card_clock_text(figures, busy));
     } else {
         tracing::debug!("{}", card_clock_text(figures, busy));
     }
     busy
+}
+
+/// The level of [`card_clock_line`]: info when `LARP_CARD_TIMES` asked for the
+/// card's times (`card_times`), else debug.
+fn card_clock_level(card_times: bool) -> tracing::Level {
+    if card_times { tracing::Level::INFO } else { tracing::Level::DEBUG }
 }
 
 /// [`card_clock_line`]'s words: [`CARD_CLOCK_US`]'s figures in ms per frame
@@ -1840,7 +1846,13 @@ fn card_clock_text([idle, behind, stood, both, graphics, compute]: [f64; 6], bus
 
 #[cfg(test)]
 mod card_clock_tests {
-    use super::card_clock_text;
+    use super::{card_clock_level, card_clock_text};
+
+    #[test]
+    fn the_card_clock_line_is_at_info_only_when_card_times_are_asked_for() {
+        assert_eq!(card_clock_level(true), tracing::Level::INFO);
+        assert_eq!(card_clock_level(false), tracing::Level::DEBUG);
+    }
 
     #[test]
     fn the_card_clock_line_says_each_figure_in_its_place() {
