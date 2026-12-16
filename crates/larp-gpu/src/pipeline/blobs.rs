@@ -155,17 +155,72 @@ pub(crate) fn save_created() {
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+        Some(Ok((new, listed))) => {
+            SAVES[LIST].succeeded();
+            if new > 0 {
+                tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+            }
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
-    }
-    match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        Some(Err(e)) => SAVES[LIST].failed(&e),
         None => {}
     }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => {
+            SAVES[MANIFEST].succeeded();
+            tracing::debug!(entries, "pipeline warm manifest: saved for the next start")
+        }
+        Some(Err(e)) => SAVES[MANIFEST].failed(&e),
+        None => {}
+    }
+}
+
+const LIST: usize = 0;
+const MANIFEST: usize = 1;
+/// The saves [`save_created`] makes about every 20 s: the list of the
+/// title's creations and the warm manifest.
+static SAVES: [SaveFailures; 2] = [
+    SaveFailures::new("pipeline creations: the list for the next start is not saved"),
+    SaveFailures::new("pipeline warm manifest: not saved"),
+];
+
+/// Failed saves of one kind in a row. The first is a warning (on a full drive
+/// it says what to do), the rest go to debug, and a save that works again says
+/// how many failed. Repeating the warning every 20 s told nobody more.
+struct SaveFailures {
+    what: &'static str,
+    in_a_row: AtomicU64,
+}
+
+impl SaveFailures {
+    const fn new(what: &'static str) -> Self {
+        Self { what, in_a_row: AtomicU64::new(0) }
+    }
+
+    fn failed(&self, error: &std::io::Error) {
+        let before = self.in_a_row.fetch_add(1, Relaxed);
+        let what = self.what;
+        match (before, drive_full(error)) {
+            (0, true) => tracing::warn!(
+                error = %error,
+                "{what}: the cache's drive is full. Free some space or move the cache with LARP_CACHE_DIR; until \
+                 then the next start makes again what this run could not keep (later failures are logged at debug)"
+            ),
+            (0, false) => tracing::warn!(error = %error, "{what} (later failures are logged at debug)"),
+            _ => tracing::debug!(error = %error, in_a_row = before + 1, "{what}"),
+        }
+    }
+
+    fn succeeded(&self) {
+        let failed = self.in_a_row.swap(0, Relaxed);
+        if failed > 0 {
+            tracing::info!(failed, "{}: saved again after {failed} failed attempts", self.what);
+        }
+    }
+}
+
+/// Whether `error` is a full drive (`ERROR_DISK_FULL`, `ERROR_HANDLE_DISK_FULL`).
+fn drive_full(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull || matches!(error.raw_os_error(), Some(112 | 39))
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -1374,6 +1429,28 @@ mod tests {
         assert_eq!(refused, Some(1));
         assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
         assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
+    }
+
+    #[test]
+    fn a_full_drive_is_recognised_by_kind_and_by_windows_code() {
+        assert!(drive_full(&std::io::Error::from(std::io::ErrorKind::StorageFull)));
+        assert!(drive_full(&std::io::Error::from_raw_os_error(112)));
+        assert!(drive_full(&std::io::Error::from_raw_os_error(39)));
+        assert!(!drive_full(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
+    fn failed_saves_count_in_a_row_and_a_success_resets_them() {
+        let saves = SaveFailures::new("test save");
+        let full = std::io::Error::from_raw_os_error(112);
+        for _ in 0..3 {
+            saves.failed(&full);
+        }
+        assert_eq!(saves.in_a_row.load(Relaxed), 3, "only the first is a warning, all are counted");
+        saves.succeeded();
+        assert_eq!(saves.in_a_row.load(Relaxed), 0);
+        saves.failed(&full);
+        assert_eq!(saves.in_a_row.load(Relaxed), 1, "after a success the next failure warns again");
     }
 
     #[test]
