@@ -13,7 +13,10 @@
       and per-logical-core CPU %
   and one row per busy thread to <OutDir>\threads.csv (CPU % of ONE core per thread, so a
   value near 100 means that thread alone is saturated - the usual reason a "24% CPU"
-  process can still be CPU-bound).
+  process can still be CPU-bound). Each thread row carries the thread's name (larp-list-3,
+  nv.sl.dlss_g.thread.dlssg ...) and the module+offset of its start address. At the end,
+  <OutDir>\thread-groups.csv sums CPU over the whole capture by thread group (the name
+  without its trailing number, else the start address), every thread counted.
   nvidia-smi reads only the card -GpuIndex (default 0), so a second adapter cannot shift the
   columns. If a PresentMon 2.x console build is given with -PresentMon, or PresentMon.exe is
   on PATH, it is started alongside, writing <OutDir>\presentmon.csv; it is not downloaded.
@@ -45,6 +48,48 @@ $gamePid = $proc.Id
 $cores = [Environment]::ProcessorCount
 "capturing pid $gamePid for $DurationS s every $IntervalS s into $OutDir"
 
+# Thread labels: the name a thread gave itself (GetThreadDescription; Rust's std names its
+# threads this way, for example larp-list-3) and the module of its start address, which tells
+# unnamed threads apart (the title's own threads, the driver's, Streamline's).
+Add-Type -Namespace VodkaPerf -Name Thread -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+[DllImport("kernel32.dll")] public static extern int GetThreadDescription(IntPtr h, out IntPtr text);
+[DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);
+[DllImport("ntdll.dll")] public static extern int NtQueryInformationThread(IntPtr h, int cls, out IntPtr value, int length, IntPtr returned);
+'@
+$modules = @($proc.Modules | ForEach-Object { [pscustomobject]@{ Base = $_.BaseAddress.ToInt64(); End = $_.BaseAddress.ToInt64() + $_.ModuleMemorySize; Name = $_.ModuleName } })
+$labels = @{}
+function Get-ThreadLabel([int]$Tid) {
+    if ($labels.ContainsKey($Tid)) { return $labels[$Tid] }
+    $name = ''; $start = ''
+    # THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION (the start address needs the latter).
+    $h = [VodkaPerf.Thread]::OpenThread(0x0840, $false, [uint32]$Tid)
+    if ($h -ne [IntPtr]::Zero) {
+        try {
+            $text = [IntPtr]::Zero
+            if ([VodkaPerf.Thread]::GetThreadDescription($h, [ref]$text) -ge 0 -and $text -ne [IntPtr]::Zero) {
+                $name = [Runtime.InteropServices.Marshal]::PtrToStringUni($text)
+                [void][VodkaPerf.Thread]::LocalFree($text)
+            }
+            $address = [IntPtr]::Zero
+            # 9 = ThreadQuerySetWin32StartAddress
+            if ([VodkaPerf.Thread]::NtQueryInformationThread($h, 9, [ref]$address, [IntPtr]::Size, [IntPtr]::Zero) -eq 0) {
+                $a = $address.ToInt64()
+                $m = $modules | Where-Object { $a -ge $_.Base -and $a -lt $_.End } | Select-Object -First 1
+                $start = if ($m) { '{0}+0x{1:x}' -f $m.Name, ($a - $m.Base) } else { '0x{0:x}' -f $a }
+            }
+        } finally { [void][VodkaPerf.Thread]::CloseHandle($h) }
+    }
+    # The group sums threads of one kind: the name without its trailing number, else the
+    # start address (the title's unnamed threads all start at the same function).
+    $group = if ($name) { $name -replace '[-_ #]?\d+$', '' } elseif ($start) { "($start)" } else { '(unknown)' }
+    $labels[$Tid] = [pscustomobject]@{ Name = $name; Start = $start; Group = $group }
+    $labels[$Tid]
+}
+# CPU milliseconds per thread group over the whole capture, every thread counted.
+$groupMs = @{}
+
 $smi = (Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source
 $smiFields = 'utilization.gpu,utilization.memory,clocks.sm,clocks.mem,power.draw,temperature.gpu,memory.used,pcie.link.gen.current,pcie.link.width.current,clocks_event_reasons.active'
 
@@ -67,6 +112,7 @@ $prevThreads = @{}
 $rows = [System.Collections.Generic.List[object]]::new()
 $columns = [System.Collections.Generic.List[string]]::new()
 $prevAt = Get-Date
+$captureStart = $prevAt
 foreach ($t in (Get-Process -Id $gamePid).Threads) { try { $prevThreads[$t.Id] = $t.TotalProcessorTime.TotalMilliseconds } catch {} }
 
 $end = (Get-Date).AddSeconds($DurationS)
@@ -120,10 +166,19 @@ while ((Get-Date) -lt $end) {
         try {
             $ms = $t.TotalProcessorTime.TotalMilliseconds
             $before = $prevThreads[$t.Id]; $prevThreads[$t.Id] = $ms
+            # A thread born since the last sample counts from 0.
+            $delta = if ($null -ne $before) { $ms - $before } else { $ms }
+            if ($delta -gt 0) {
+                $g = (Get-ThreadLabel $t.Id).Group
+                $groupMs[$g] = [double]$groupMs[$g] + $delta
+            }
             if ($null -ne $before) { [pscustomobject]@{ time = $row.time; tid = $t.Id; core_pct = [math]::Round(100 * ($ms - $before) / $elapsedMs, 1); priority = $t.PriorityLevel; state = $t.ThreadState } }
         } catch {}
     }
-    $busy = @($busy | Sort-Object core_pct -Descending | Select-Object -First $TopThreads)
+    $busy = @($busy | Sort-Object core_pct -Descending | Select-Object -First $TopThreads | ForEach-Object {
+        $l = Get-ThreadLabel $_.tid
+        $_ | Add-Member -NotePropertyMembers @{ name = $l.Name; start = $l.Start; group = $l.Group } -PassThru
+    })
     $row.vodka_cpu_cores_used_top = [math]::Round(($busy | Measure-Object core_pct -Sum).Sum / 100, 2)
     $row.vodka_hottest_thread_pct = if ($busy.Count) { $busy[0].core_pct } else { 0 }
     $prevAt = $now
@@ -139,4 +194,15 @@ while ((Get-Date) -lt $end) {
 }
 
 if ($pm -and -not $pm.HasExited) { $pm.WaitForExit(10000) | Out-Null }
-"done: $sysCsv, $thrCsv"
+
+# CPU by thread group over the whole capture, in % of one core: the 66 unnamed title threads
+# or the 8 larp-list workers add up here even when no single one of them is in the top rows.
+$groupCsv = Join-Path $OutDir 'thread-groups.csv'
+$spanMs = [math]::Max(1, ($prevAt - $captureStart).TotalMilliseconds)
+$groups = @($groupMs.Keys | ForEach-Object {
+    [pscustomobject]@{ group = $_; threads = @($labels.Values | Where-Object Group -eq $_).Count; core_pct = [math]::Round(100 * $groupMs[$_] / $spanMs, 1) }
+} | Sort-Object core_pct -Descending)
+$groups | Export-Csv -NoTypeInformation -Encoding UTF8 $groupCsv -Force
+"CPU by thread group (% of one core, whole capture):"
+$groups | Select-Object -First 12 | Format-Table -AutoSize | Out-String -Width 200
+"done: $sysCsv, $thrCsv, $groupCsv"
