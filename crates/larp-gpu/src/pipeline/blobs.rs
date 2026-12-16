@@ -199,14 +199,14 @@ impl SaveFailures {
     fn failed(&self, error: &std::io::Error) {
         let before = self.in_a_row.fetch_add(1, Relaxed);
         let what = self.what;
-        match (before, drive_full(error)) {
-            (0, true) => tracing::warn!(
+        match failure_note(before, drive_full(error)) {
+            FailureNote::FullDrive => tracing::warn!(
                 error = %error,
                 "{what}: the cache's drive is full. Free some space or move the cache with LARP_CACHE_DIR; until \
                  then the next start makes again what this run could not keep (later failures are logged at debug)"
             ),
-            (0, false) => tracing::warn!(error = %error, "{what} (later failures are logged at debug)"),
-            _ => tracing::debug!(error = %error, in_a_row = before + 1, "{what}"),
+            FailureNote::Warn => tracing::warn!(error = %error, "{what} (later failures are logged at debug)"),
+            FailureNote::Debug => tracing::debug!(error = %error, in_a_row = before + 1, "{what}"),
         }
     }
 
@@ -218,9 +218,28 @@ impl SaveFailures {
     }
 }
 
-/// Whether `error` is a full drive (`ERROR_DISK_FULL`, `ERROR_HANDLE_DISK_FULL`).
+/// How [`SaveFailures::failed`] reports a failure, given how many failed in a
+/// row before it: only the first of a run is a warning.
+#[derive(Debug, PartialEq, Eq)]
+enum FailureNote {
+    FullDrive,
+    Warn,
+    Debug,
+}
+
+fn failure_note(before: u64, full: bool) -> FailureNote {
+    match (before, full) {
+        (0, true) => FailureNote::FullDrive,
+        (0, false) => FailureNote::Warn,
+        _ => FailureNote::Debug,
+    }
+}
+
+/// Whether `error` is a full drive. On Windows std maps `ERROR_DISK_FULL`
+/// (112) and `ERROR_HANDLE_DISK_FULL` (39) to `StorageFull`, so the kind is
+/// the whole check (a raw 39 would be `ENOTEMPTY` on Unix).
 fn drive_full(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::StorageFull || matches!(error.raw_os_error(), Some(112 | 39))
+    error.kind() == std::io::ErrorKind::StorageFull
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -1451,6 +1470,14 @@ mod tests {
         assert_eq!(saves.in_a_row.load(Relaxed), 0);
         saves.failed(&full);
         assert_eq!(saves.in_a_row.load(Relaxed), 1, "after a success the next failure warns again");
+    }
+
+    #[test]
+    fn only_the_first_failure_in_a_row_is_a_warning() {
+        assert_eq!(failure_note(0, true), FailureNote::FullDrive);
+        assert_eq!(failure_note(0, false), FailureNote::Warn);
+        assert_eq!(failure_note(1, true), FailureNote::Debug);
+        assert_eq!(failure_note(7, false), FailureNote::Debug);
     }
 
     #[test]
