@@ -3879,7 +3879,9 @@ fn boost_warm_start(pool: Pool) {
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let current = pool.started;
-    let target = warm_start_target(logical, current, memory_status().map(|m| m.ull_avail_phys));
+    // Each worker needs its slot (`next`): never past the slots made at the start.
+    let slots = PIPELINE_WORKER_SLOTS.get().map_or(current, |s| s.len());
+    let target = warm_start_target(logical, current, memory_status().map(|m| m.ull_avail_phys)).min(slots);
     let at = super::blobs::MADE.load(Ordering::Relaxed);
     let mut added = 0;
     for i in current..target {
