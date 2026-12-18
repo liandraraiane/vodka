@@ -1803,6 +1803,9 @@ fn card_clock_enabled() -> bool {
         || *FORCE.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1"))
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
+        // Asked for the card's times, the frame-rate line logs this clock at
+        // info (card_clock_line), so it has to be kept.
+        || crate::cardzones::times()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
