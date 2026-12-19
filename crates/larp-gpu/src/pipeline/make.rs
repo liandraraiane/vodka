@@ -3801,12 +3801,12 @@ fn warm_boost_allowed(pool: &Pool, holding: bool) -> bool {
 }
 
 /// How the worker counts were chosen: by the defaults for this CPU and RAM,
-/// or by `LARP_PIPELINE_WORKERS`, or capped for an AMD driver.
+/// or by `LARP_PIPELINE_WORKERS`, or capped by the vendor policy (AMD drivers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sizing {
     Defaults,
     Asked,
-    Amd,
+    Capped,
 }
 
 fn worker_sizing() -> Sizing {
@@ -3815,8 +3815,8 @@ fn worker_sizing() -> Sizing {
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
     if asked {
         Sizing::Asked
-    } else if larp_shader::emit::host_is_amd() {
-        Sizing::Amd
+    } else if crate::vendor::policy().pipeline_worker_cap.is_some() {
+        Sizing::Capped
     } else {
         Sizing::Defaults
     }
@@ -5123,7 +5123,7 @@ mod tests {
     fn the_warm_start_boost_keeps_out_of_asked_amd_recovery_and_ended_starts() {
         assert!(warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), true));
         assert!(!warm_boost_allowed(&warm_pool(Sizing::Asked, 8), true), "LARP_PIPELINE_WORKERS");
-        assert!(!warm_boost_allowed(&warm_pool(Sizing::Amd, 8), true), "larp #208");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Capped, 8), true), "larp #208");
         assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 12), true), "startup recovery");
         assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), false), "startup hold over");
     }
